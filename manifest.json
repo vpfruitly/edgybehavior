@@ -5,6 +5,7 @@
   "description": "Play Edgy behavior and orgasm presets with recreated Edgy movement. Import your own .edgy files.",
   "author": "vpfruitly",
   "main": "index.js",
+  "icon": "icon.svg",
   "category": "devices",
   "homepage": "https://github.com/vpfruitly/edgybehavior",
   "keywords": ["stroke", "generated", "patterns", "theedgy", "edging", "edgy"],
