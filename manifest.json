@@ -1,0 +1,11 @@
+{
+  "id": "edgybehavior",
+  "name": "edgybehavior",
+  "version": "0.1.0",
+  "description": "Play Edgy behavior and orgasm presets with recreated Edgy movement. Import your own .edgy files.",
+  "author": "vpfruitly",
+  "main": "index.js",
+  "api": 15,
+  "minPlayhound": "2.4.6",
+  "permissions": ["device", "player"]
+}
