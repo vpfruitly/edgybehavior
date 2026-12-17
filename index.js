@@ -3364,6 +3364,11 @@ export default function activate(ctx) {
   const PAUSE_CONFIRM_MS = 100;
   let videoWasPlaying = ctx.player.state().playing;
   let pauseConfirmTimer = 0;
+  // True only when WE paused the motion for the video (follow-video pause).
+  // A video-play resume acts on this flag alone, so a pause the user made
+  // manually (Pause button / script takeover) is never auto-resumed by a
+  // later play. Cleared on every pause→play flip either way.
+  let followVideoPaused = false;
   function clearPauseConfirm() {
     if (pauseConfirmTimer) { clearTimeout(pauseConfirmTimer); pauseConfirmTimer = 0; }
   }
@@ -3378,11 +3383,21 @@ export default function activate(ctx) {
       clearPauseConfirm();
       pauseConfirmTimer = setTimeout(() => {
         pauseConfirmTimer = 0;
-        if (followPause && !ctx.player.state().playing) pauseBehavior();
+        if (
+          followPause &&
+          !ctx.player.state().playing &&
+          mode === 'behavior' &&
+          !paused
+        ) {
+          pauseBehavior();
+          followVideoPaused = true;
+        }
       }, PAUSE_CONFIRM_MS);
     } else if (!was && playing) {
       clearPauseConfirm();
-      if (paused && !scriptDrivingSeen) resumeBehavior();
+      const ours = followVideoPaused;
+      followVideoPaused = false;
+      if (ours && paused && !scriptDrivingSeen) resumeBehavior();
     }
   });
 
@@ -3394,7 +3409,7 @@ export default function activate(ctx) {
   const importBox = makeCollapsibleBox('Import', { icon: 'download' });
   importBox.body.append(chooseBtn, importBtnRow, importNote);
   // TEMP (dev only): master debug flag
-  const DEBUG_MODE = true;
+  const DEBUG_MODE = false;
 
   // Welcome overlay: a layer over every box inside the panel's scroll
   // container, shown over the full space of the side panel. Shown once on the
@@ -3426,7 +3441,7 @@ export default function activate(ctx) {
           <li>Create your own custom presets on <a href="https://theedgy.app/">TheEdgy.app</a> and export them to an .edgy file.</li>
           <li>Purchase additional packs from the creator of TheEdgy <a href="https://ko-fi.com/glavious/shop">here</a>.</li>
         </ol>
-        <p>I think the additional packs from Glavious (TheEdgy's creator) are well worth it and I encourage you to reward his work as the creator of the .edgy file format.</p>
+        <p>I think the additional packs from <a href="https://ko-fi.com/glavious">Glavious</a> are well worth it and I encourage you to reward his work as the creator of the .edgy file format.</p>
         </div>
         <div class="bh-welcome-buttons">
           <button class="bh-welcome-dismiss bh-btn bh-btn-active">Let's go!</button>
