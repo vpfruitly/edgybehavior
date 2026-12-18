@@ -1944,6 +1944,7 @@ export default function activate(ctx) {
     if (shown !== gestureShown) {
       gestureShown = shown;
       highlightActiveGesture();
+      syncGNameCap();
     }
   }
 
@@ -1963,6 +1964,7 @@ export default function activate(ctx) {
     if (gestureTimer) clearInterval(gestureTimer);
     gestureTimer = null;
     highlightActiveGesture();
+    syncGNameCap();
   }
 
   // Behavior section
@@ -2079,6 +2081,7 @@ export default function activate(ctx) {
   forceStopNote.hidden = true;
   motionBox.header.append(forceStopNote);
   function updateTransportButtons() {
+    syncGNameCap();
     // Pause only makes sense for the looping behavior (an orgasm is a
     // one-shot build-up with no timeline to hold).
     // Pause stays labeled "Pause" and goes inactive once paused — only
@@ -2386,6 +2389,8 @@ export default function activate(ctx) {
         ctx.storage.set('orgasmId', match.id);
       }
     }
+    syncOgNameCap();
+    syncGNameCap();
     updateGestureList();
     // Swap in the new behavior immediately only if one is already looping;
     // otherwise (idle, paused, or mid-finish) wait for the Start button.
@@ -2495,6 +2500,7 @@ export default function activate(ctx) {
     }
     renderOgLock();
     updateTransportButtons();
+    syncOgNameCap();
     ctx.storage.set('ogLocked', ogLocked);
   };
   renderOgLock();
@@ -2594,7 +2600,14 @@ export default function activate(ctx) {
   chooseBtn.type = 'button';
   chooseBtn.className = 'bh-btn';
   chooseBtn.textContent = 'Import .edgy Files';
-  chooseBtn.onclick = () => fileInput.click();
+  // showPicker() is the explicit file-picker API; fall back to click() for older hosts.
+  chooseBtn.onclick = () => {
+    try {
+      fileInput.showPicker();
+    } catch (e) {
+      fileInput.click();
+    }
+  };
   const manageBtn = document.createElement('button');
   manageBtn.className = 'bh-btn';
   manageBtn.textContent = 'Manage Imported';
@@ -2604,20 +2617,64 @@ export default function activate(ctx) {
   // combo presets) go to the Orgasm list, everything else to the Behavior
   // list. Parsing only collects candidates — nothing is added to the lists
   // until the review overlay's "Import" button is pressed.
+  // Edgy's parseBehaviorFile/parseOrgasmDefFile validation: the file's version
+  // must be an integer >= 1 (missing or non-integer -> invalidFile, skipped);
+  // a version above the known range means "requires a newer version of The
+  // Edgy" (behavior files cap at 2, funscript-orgasm files at 1).
+  // Returns 'ok', 'invalidFile' or 'versionTooNew' (Edgy's error codes; the
+  // import overlay shows their messages).
+  function validateVersion(json) {
+    if (!json || typeof json !== 'object' || Array.isArray(json)) return 'invalidFile';
+    const v = json.version;
+    if (!Number.isInteger(v) || v < 1) return 'invalidFile';
+    if (json.type === 'funscript-orgasms') return v > 1 ? 'versionTooNew' : 'ok';
+    return v > 2 ? 'versionTooNew' : 'ok';
+  }
+
+  const IMPORT_ERROR_MESSAGES = {
+    invalidFile: 'Invalid file format',
+    versionTooNew: 'This file requires a newer version of this plugin',
+  };
+
+  // Edgy's structural validation (parseBehaviorFile/parseOrgasmDefFile):
+  // behaviors must be a non-empty array; each item needs string name + id.
+  // Behavior files additionally require each item to have channels or
+  // velocityCurve arrays; funscript-orgasm items only need name/id.
+  // Returns the items, or null (invalidFile).
+  function validateItems(json) {
+    if (!Array.isArray(json.behaviors) || json.behaviors.length === 0) return null;
+    const isFunscript = json.type === 'funscript-orgasms';
+    for (const item of json.behaviors) {
+      if (!item || typeof item !== 'object') return null;
+      if (typeof item.name !== 'string' || typeof item.id !== 'string') return null;
+      if (!isFunscript && !Array.isArray(item.channels) && !Array.isArray(item.velocityCurve)) {
+        return null;
+      }
+    }
+    return json.behaviors;
+  }
+
   async function scanFiles(files) {
     const candidates = []; // {kind: 'behavior'|'orgasm', item}
+    const errors = []; // {name, message} per failed file
     for (const file of files) {
       let json;
       try {
         json = JSON.parse(await file.text());
       } catch (e) {
+        errors.push({ name: file.name ?? 'file', message: IMPORT_ERROR_MESSAGES.invalidFile });
         continue;
       }
-      const items = Array.isArray(json)
-        ? json
-        : Array.isArray(json.behaviors)
-          ? json.behaviors
-          : [json];
+      const ver = validateVersion(json);
+      if (ver !== 'ok') {
+        errors.push({ name: file.name ?? 'file', message: IMPORT_ERROR_MESSAGES[ver] });
+        continue;
+      }
+      const items = validateItems(json);
+      if (!items) {
+        errors.push({ name: file.name ?? 'file', message: IMPORT_ERROR_MESSAGES.invalidFile });
+        continue;
+      }
       // Gesture pool for gestureIds references: union of all items' gestures.
       const pool = [];
       for (const item of items) {
@@ -2626,8 +2683,6 @@ export default function activate(ctx) {
         }
       }
       for (const item of items) {
-        if (!item || typeof item !== 'object') continue;
-        if (!item.channels && !item.velocityCurve) continue; // not a behavior
         const resolved = resolveGestureRefs(item, pool);
         if (resolved.isFunscriptOrgasm === true) {
           candidates.push({ kind: 'orgasm', item });
@@ -2641,7 +2696,7 @@ export default function activate(ctx) {
         }
       }
     }
-    return candidates;
+    return { candidates, errors };
   }
 
   // Review overlay (styled like the welcome overlay): every candidate with a
@@ -2658,7 +2713,7 @@ export default function activate(ctx) {
     if (!welcomeEl && !manageOverlayEl) root.classList.remove('bh-overlay-open');
   }
 
-  function showImportReview(candidates) {
+  function showImportReview(candidates, errors = []) {
     hideImportReview();
     const el = document.createElement('div');
     el.className = 'bh-import-overlay';
@@ -2738,6 +2793,20 @@ export default function activate(ctx) {
     btnRow.className = 'bh-import-btn-row';
     btnRow.append(btn, cancelBtn);
     el.append(title, list, btnRow);
+    if (errors.length > 0) {
+      const heading = document.createElement('label');
+      heading.className = 'bh-import-heading';
+      heading.textContent = 'Failed imports';
+      el.appendChild(heading);
+      const listEl = document.createElement('ol');
+      listEl.className = 'bh-import-errors';
+      for (const { name, message } of errors) {
+        const li = document.createElement('li');
+        li.textContent = `${name} failed to import: ${message}`;
+        listEl.appendChild(li);
+      }
+      el.appendChild(listEl);
+    }
     importOverlayKey = (e) => {
       if (e.key === 'Escape') hideImportReview();
     };
@@ -2773,9 +2842,53 @@ export default function activate(ctx) {
   fileInput.onchange = async () => {
     const files = Array.from(fileInput.files ?? []);
     fileInput.value = '';
-    const candidates = await scanFiles(files);
-    if (candidates.length > 0) showImportReview(candidates);
+    const { candidates, errors } = await scanFiles(files);
+    if (candidates.length > 0) showImportReview(candidates, errors);
+    else if (errors.length > 0) showImportErrors(errors);
   };
+
+  // Error overlay: which file failed and why, with a single close button.
+  let importErrorEl = null;
+  let importErrorKey = null;
+  function hideImportErrors() {
+    if (!importErrorEl) return;
+    if (importErrorKey) window.removeEventListener('keydown', importErrorKey);
+    importErrorEl.remove();
+    importErrorEl = null;
+    importErrorKey = null;
+    if (!welcomeEl && !manageOverlayEl) root.classList.remove('bh-overlay-open');
+  }
+  function showImportErrors(errors) {
+    hideImportErrors();
+    const el = document.createElement('div');
+    el.className = 'bh-import-overlay';
+    const title = document.createElement('h3');
+    title.textContent = 'Failed to import';
+    el.appendChild(title);
+    for (const { name, message } of errors) {
+      const row = document.createElement('div');
+      row.className = 'bh-import-item';
+      row.textContent = `${name}: ${message}`;
+      el.appendChild(row);
+    }
+    const btnRow = document.createElement('div');
+    btnRow.className = 'bh-import-btn-row';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'bh-btn bh-btn-active';
+    closeBtn.textContent = 'Close';
+    closeBtn.onclick = hideImportErrors;
+    btnRow.appendChild(closeBtn);
+    el.appendChild(btnRow);
+    importErrorKey = (e) => {
+      if (e.key === 'Escape') hideImportErrors();
+    };
+    window.addEventListener('keydown', importErrorKey);
+    root.parentElement?.scrollTo({ top: 0 });
+    root.classList.add('bh-overlay-open');
+    root.appendChild(el);
+    importErrorEl = el;
+  }
 
   // Manage Imported overlay: lists every imported preset with checkboxes and
   // a two-click-to-confirm "Delete" button that removes the checked entries
@@ -2867,6 +2980,9 @@ export default function activate(ctx) {
       updateImportNote();
       updateGestureList();
       updateTransportButtons();
+      syncOgNameCap();
+      syncBhNameCap();
+      syncGNameCap();
       hideManageReview();
       persistImports().catch(() => {});
     };
@@ -2891,6 +3007,7 @@ export default function activate(ctx) {
   ogSelect.onchange = () => {
     orgasmSelId = ogSelect.value;
     ctx.storage.set('orgasmId', orgasmSelId);
+    syncOgNameCap();
     updateOgGestureList();
   };
 
@@ -3170,6 +3287,9 @@ export default function activate(ctx) {
 
       updateGestureList();
       updateTransportButtons(); // an empty restored list disables Start
+      syncOgNameCap();
+      syncBhNameCap();
+      syncGNameCap();
     } catch (e) {
       // ignore restore failures
     }
@@ -3177,7 +3297,17 @@ export default function activate(ctx) {
   restorePersisted();
 
   // Collapsible boxes: behavior, gestures, orgasm, import.
-  const controlBox = makeCollapsibleBox('Behavior', { icon: 'flow' });
+  // Declared first: syncGNameCap reads it and can be called during mount
+  // (updateTransportButtons -> updateGestureList) before the box's other
+  // siblings are created below.
+  const gesturesBox = makeCollapsibleBox('Gestures', {
+    icon: 'activity',
+    onCollapsedChange: () => syncGNameCap(),
+  });
+  const controlBox = makeCollapsibleBox('Behavior', {
+    icon: 'flow',
+    onCollapsedChange: () => syncBhNameCap(),
+  });
   // Group the arousal slider and its percentage preset buttons into one
   // rounded inner box (same treatment as the finish-mode groups).
   const arousalGroup = document.createElement('div');
@@ -3190,11 +3320,41 @@ export default function activate(ctx) {
   // Gestures: the probability-list capsules get their own collapsible box,
   // kept right after the Behavior box they describe (same inner-group
   // treatment as the other boxes).
-  const gesturesBox = makeCollapsibleBox('Gestures', { icon: 'activity' });
   const gestureGroup = document.createElement('div');
   gestureGroup.className = 'bh-group-box';
   gestureGroup.append(gestureListBox);
   gesturesBox.body.append(gestureGroup);
+  // Name capsule for the Gestures box: shows the current behavior's first
+  // gesture name (the loop is pre-compiled, so there's no per-move callback
+  // to read a live gesture from).
+  var gCapReady = false; // flip true once gesturesBox is initialized below
+  const gNameCap = document.createElement('span');
+  gNameCap.className = 'bh-og-cap';
+  function syncGNameCap() {
+    // TDZ guard: refreshDeviceProfile() runs syncGNameCap at mount, before
+    // gesturesBox is initialized. `var` hoists (undefined at entry), so the
+    // flag check is safe from the TDZ — a const/let would throw.
+    if (!gCapReady) return;
+    const collapsed = gesturesBox.body.classList.contains('bh-collapsed');
+    // The gesture currently playing, from the live track (behavior loop OR
+    // finish mode — the compiled track tags every move with its gesture).
+    // Base strokes carry no name: nothing shows for them.
+    const name = gestureShown || '';
+    gNameCap.textContent = name;
+    gNameCap.classList.add('bh-og-cap-hidden');
+    if (!collapsed || !gNameCap.textContent) return;
+    gNameCap.classList.remove('bh-og-cap-hidden'); // measure while visible
+    const titleEl = gesturesBox.header.querySelector('.bh-label');
+    const t = titleEl.getBoundingClientRect();
+    const b = gesturesBox.header.getBoundingClientRect();
+    const capW = gNameCap.offsetWidth;
+    if (b.right - t.right - 12 < capW) gNameCap.classList.add('bh-og-cap-hidden');
+  }
+  window.addEventListener('resize', syncGNameCap);
+  new ResizeObserver(syncGNameCap).observe(gesturesBox.header);
+  gesturesBox.header.append(gNameCap);
+  gCapReady = true;
+  syncGNameCap();
   // Child box: capsules for the selected finish mode's orgasmGestures.
   const ogGestureGroup = document.createElement('div');
   ogGestureGroup.className = 'bh-group-box';
@@ -3202,7 +3362,35 @@ export default function activate(ctx) {
   gesturesBox.body.append(ogGestureGroup);
   // The Start/Stop transport toggle lives in the box header, right-aligned
   // on the title row (see the .bh-box-header .bh-btn CSS).
-  controlBox.header.append(playBtn);
+  // Name capsule: shows the selected behavior's name between the header
+  // title and the transport button, but only while the box is collapsed AND
+  // there is enough horizontal room for it (measured in syncBhNameCap below).
+  const bhNameCap = document.createElement('span');
+  bhNameCap.className = 'bh-og-cap';
+  function syncBhNameCap() {
+    const collapsed = controlBox.body.classList.contains('bh-collapsed');
+    const sel = behaviors.find((p) => p.id === behaviorSelId);
+    bhNameCap.textContent = sel?.name ?? '';
+    bhNameCap.classList.add('bh-og-cap-hidden');
+    if (collapsed && bhNameCap.textContent) {
+      bhNameCap.classList.remove('bh-og-cap-hidden'); // measure while visible
+      // Room between the title and the button (same logic as syncOgNameCap).
+      const titleEl = controlBox.header.querySelector('.bh-label');
+      const t = titleEl.getBoundingClientRect();
+      const b = playBtn.getBoundingClientRect();
+      const capW = bhNameCap.offsetWidth;
+      if (b.left - t.right - 12 < capW) bhNameCap.classList.add('bh-og-cap-hidden');
+    }
+    // The button's auto margin follows the capsule: whichever element is
+    // visible right-most keeps it (one at a time).
+    playBtn.classList.toggle('bh-header-right', bhNameCap.classList.contains('bh-og-cap-hidden'));
+  }
+  window.addEventListener('resize', syncBhNameCap);
+  new ResizeObserver(syncBhNameCap).observe(controlBox.header);
+  syncBhNameCap();
+  // Order matters: the capsule must come before the right-aligned button so
+  // the button stays last (matches the Finish Mode header layout).
+  controlBox.header.append(bhNameCap, playBtn);
   updateGestureList();
 
   const orgasmBox = makeCollapsibleBox('Finish Mode', {
@@ -3210,7 +3398,16 @@ export default function activate(ctx) {
     // Keep the header button's visibility in sync with the box state — this
     // also covers the deferred restore of a saved collapsed state.
     onCollapsedChange: (c) => {
-      if (orgasmHeaderBtn) orgasmHeaderBtn.classList.toggle('bh-header-btn-hidden', !c);
+      if (orgasmHeaderBtn) {
+        orgasmHeaderBtn.classList.toggle('bh-header-btn-hidden', !c);
+        // Expanded: the hidden mirror button regains the auto margin so it
+        // keeps reserving the right slot (capsule is hidden then anyway).
+        orgasmHeaderBtn.classList.toggle(
+          'bh-header-right',
+          ogNameCap.classList.contains('bh-og-cap-hidden'),
+        );
+      }
+      syncOgNameCap();
     },
   });
   // Header "Finish" button: the big Finish button's look (.bh-orgasm-btn),
@@ -3224,7 +3421,37 @@ export default function activate(ctx) {
   orgasmHeaderBtn.title = 'Finish';
   // Hidden (not removed) while expanded, so the header keeps a constant
   // height and the title doesn't shift up/down on collapse toggles.
+  // Name capsule: shows the selected finish mode's name between the header
+  // title and the button, but only while the box is collapsed AND there is
+  // enough horizontal room for it (measured in syncOgNameCap below).
+  const ogNameCap = document.createElement('span');
+  ogNameCap.className = 'bh-og-cap';
+  function syncOgNameCap() {
+    const collapsed = orgasmBox.body.classList.contains('bh-collapsed');
+    const sel = orgasms.find((p) => p.id === orgasmSelId);
+    ogNameCap.textContent = sel?.name ?? '';
+    ogNameCap.classList.add('bh-og-cap-hidden');
+    if (collapsed && ogNameCap.textContent) {
+      ogNameCap.classList.remove('bh-og-cap-hidden'); // measure while visible
+      // Room between the title and the button. Both rects are in viewport
+      // coordinates; offsetWidth is the capsule's own width (it no longer
+      // stretches, so this is its natural width).
+      const titleEl = orgasmBox.header.querySelector('.bh-label');
+      const t = titleEl.getBoundingClientRect();
+      const b = orgasmHeaderBtn.getBoundingClientRect();
+      const capW = ogNameCap.offsetWidth;
+      if (b.left - t.right - 12 < capW) ogNameCap.classList.add('bh-og-cap-hidden');
+    }
+    // The button's auto margin follows the capsule (see syncBhNameCap).
+    orgasmHeaderBtn.classList.toggle(
+      'bh-header-right',
+      ogNameCap.classList.contains('bh-og-cap-hidden'),
+    );
+  }
+  window.addEventListener('resize', syncOgNameCap);
+  new ResizeObserver(syncOgNameCap).observe(orgasmBox.header);
   orgasmHeaderBtn.classList.add('bh-header-btn-hidden');
+  syncOgNameCap();
   orgasmHeaderBtn.onclick = (e) => {
     // The button sits inside the collapsible header — don't let the click
     // bubble up and toggle the box.
@@ -3233,7 +3460,7 @@ export default function activate(ctx) {
     // disabled, and a disabled button ignores .click(), so both stay in sync.
     orgasmBtn.click();
   };
-  orgasmBox.header.append(orgasmHeaderBtn);
+  orgasmBox.header.append(ogNameCap, orgasmHeaderBtn);
   // Group the Finish button and the mode dropdown + lock into one rounded
   // inner box so they read as a single unit (same treatment as the Ruin box
   // below).
@@ -3407,13 +3634,14 @@ export default function activate(ctx) {
   deviceBox.body.append(dpGroup);
 
   const importBox = makeCollapsibleBox('Import', { icon: 'download' });
-  importBox.body.append(chooseBtn, importBtnRow, importNote);
+  importBox.body.append(fileInput, chooseBtn, importBtnRow, importNote);
   // TEMP (dev only): master debug flag
   const DEBUG_MODE = false;
 
   // Welcome overlay: a layer over every box inside the panel's scroll
-  // container, shown over the full space of the side panel. Shown once on the
-  // first run (no 'welcomeSeen' in storage); the debug box can reopen it.
+  // container, shown over the full space of the side panel. Shown on every
+  // activation until the user has imported at least one preset; the debug box
+  // can reopen it.
   let welcomeEl = null;
   function showWelcome() {
     if (welcomeEl) return;
@@ -3482,7 +3710,6 @@ export default function activate(ctx) {
     welcomeEl.remove();
     root.classList.remove('bh-overlay-open');
     welcomeEl = null;
-    ctx.storage.set('welcomeSeen', true);
   }
 
   // Debug box: wipes every persisted key and reloads the page, putting the
@@ -3495,7 +3722,7 @@ export default function activate(ctx) {
   resetBtn.textContent = 'Reset State';
   resetBtn.onclick = async () => {
     for (const key of ['imported', 'behaviorId', 'orgasmId', 'ogLocked',
-      'deviceProfile', 'ruin', 'followPause', 'range', 'boxCollapsed', 'boxOrder', 'welcomeSeen']) {
+      'deviceProfile', 'ruin', 'followPause', 'range', 'boxCollapsed', 'boxOrder']) {
       try {
         ctx.storage.del(key);
       } catch (e) {
@@ -3850,15 +4077,29 @@ export default function activate(ctx) {
     /* Transport toggle in a box header: right-aligned, compact, and it
        doesn't stretch (overriding .bh-btn's flex: 1). */
     .bh-box-header .bh-btn {
-      flex: 0 0 auto; margin-left: auto; padding: 3px 10px; font-size: 12px;
+      flex: 0 0 auto; padding: 3px 10px; font-size: 12px;
     }
     /* Header Finish button (collapsed Finish Mode box): the big
        .bh-orgasm-btn's red-gradient look, shrunk to fit the header row. */
     .bh-box-header .bh-orgasm-btn {
-      flex: 0 0 auto; margin-left: auto; padding: 3px 10px; font-size: 12px;
+      flex: 0 0 auto; padding: 3px 10px; font-size: 12px;
     }
+    /* Selected finish mode's name capsule in the collapsed box header
+       (between the title and the Finish button). */
+    .bh-box-header .bh-og-cap {
+      flex: 0 0 auto; margin-left: auto; font-size: 10px;
+      padding: 1px 8px; text-align: right;
+      border-radius: 6px; border: 1px solid var(--border); background: transparent;
+      white-space: nowrap; max-width: 220px;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    .bh-box-header .bh-og-cap, .bh-box-header .bh-og-cap > * { opacity: 0.85; }
+    .bh-box-header .bh-og-cap-hidden { display: none; }
     /* Keep the header button's box in the layout while invisible (see JS). */
     .bh-box-header .bh-header-btn-hidden { visibility: hidden; }
+    /* Expanded state (capsule hidden): the header button regains the auto
+       margin so it stays right-aligned (see the sync*NameCap toggles). */
+    .bh-box-header .bh-header-right { margin-left: auto; }
     .bh-box-icon { flex-shrink: 0; opacity: 0.7; }
     .bh-chev { flex-shrink: 0; opacity: 0.55; transform: rotate(90deg); transition: transform 200ms; }
     .bh-chev-closed { transform: none; }
@@ -3964,6 +4205,7 @@ export default function activate(ctx) {
       border-bottom: 1px solid var(--border); padding-bottom: 2px;
       cursor: pointer;
     }
+    label.bh-import-heading { cursor: default; }
     .bh-import-heading input { margin-right: 5px; }
     /* The first heading (Behaviors) sits right below the overlay title. */
     .bh-import-list .bh-import-heading:first-child { margin-top: 0; }
@@ -3982,14 +4224,17 @@ export default function activate(ctx) {
       opacity: 0.85;
     }
     .bh-import-btn-row { display: flex; gap: 6px; margin-top: 24px; flex: 0 0 auto; }
+    .bh-import-errors { list-style: none; margin: 4px 0 0 0; padding: 0; opacity: 0.85; }
     .bh-import-btn-row .bh-btn { flex: 0 0 auto; }
     .bh-import-overlay .bh-delete { flex: 0 0 auto; align-self: flex-start; margin-top: 8px; }
   `);
 
-  // First run: show the welcome overlay once. hideWelcome persists 'welcomeSeen'.
+  // Show the welcome overlay until the user has imported at least one preset;
+  // once imported presets exist, it is never shown again.
   if (DEBUG_MODE) showWelcome();
-  else ctx.storage.get('welcomeSeen').then((seen) => {
-    if (!seen) showWelcome();
+  else ctx.storage.get('imported').then((saved) => {
+    const importedCount = (saved?.behaviors?.length ?? 0) + (saved?.orgasms?.length ?? 0);
+    if (importedCount === 0) showWelcome();
   });
 
   return () => {
